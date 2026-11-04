@@ -8,15 +8,48 @@ import * as flash from "./flash";
 import * as patch from "./patch";
 
 const COMPAT_EXTENSIONS: Record<string, string> = {
-    "Module-World": "github:YahboomTechnology/Module-World#main",
-    "module_world_color": "github:YahboomTechnology/module_world_color#main",
-    "tm1650": "github:YahboomTechnology/tm1650#master"
+    "Module-World": "github:YahboomTechnology/Module-World",
+    "module_world_color": "github:YahboomTechnology/module_world_color",
+    "tm1650": "github:YahboomTechnology/tm1650"
 };
 
+function ensureCloudApiRoot() {
+    if ((pxt as any).Cloud) {
+        (pxt as any).Cloud.apiRoot = "https://www.makecode.com/api/";
+    }
+}
+
+function injectStyle(styleId: string, css: string) {
+    if (typeof document === "undefined" || document.getElementById(styleId)) return;
+    const style = document.createElement("style");
+    style.id = styleId;
+    style.textContent = css;
+    document.head.appendChild(style);
+}
+
+// All hosts: the "Cloud Projects" sign-in card is useless without cloud backend
+function hideCloudProjectsCard() {
+    injectStyle("pxt-cloud-projects-card-mask", `.cloudprojectscard { display: none !important; }`);
+}
+
+// GitHub Pages only: hides the "New? Start here!" hero banner and all example gallery sections (keeps My Projects/search/import)
+function hideHomeScreenGalleries() {
+    injectStyle("pxt-home-galleries-mask", `
+        .getting-started-segment.hero,
+        .ui.segment.gallerysegment:not(.search-segment):not(.mystuff-segment) {
+            display: none !important;
+        }
+    `);
+}
+
 function applyGithubIoMasking() {
+    ensureCloudApiRoot();
     if (typeof window === "undefined" || !window.location) return;
+    hideCloudProjectsCard();
     const isGithubIo = /github\.io$/i.test(window.location.hostname);
     if (!isGithubIo) return;
+
+    hideHomeScreenGalleries();
 
     // 1. Disable auth in pxt.auth so pxt.auth.hasIdentity() evaluates to false
     if ((pxt as any).auth?.enableAuth) {
@@ -152,21 +185,25 @@ function installWorkspaceHooks() {
 
 // Patch pxt.Cloud.parseScriptId to recognize official makecode.microbit.org and microbit.org URLs
 function installScriptIdHook() {
-    const cloud = pxt.Cloud as any;
+    ensureCloudApiRoot();
+    const cloud = (pxt as any).Cloud;
     if (!cloud || cloud._compatHookInstalled) return;
     cloud._compatHookInstalled = true;
+
+    // Enforce official MakeCode API root so static hosts (e.g. GitHub Pages) do not hit relative /api/
+    cloud.apiRoot = "https://www.makecode.com/api/";
 
     const origParseScriptId = cloud.parseScriptId;
     cloud.parseScriptId = function (uri: string): string | undefined {
         if (!uri) return undefined;
         const trimmed = uri.trim();
 
-        // 1. Direct script ID (e.g. _xxxxxxxxxxxx or 23-digit id)
-        const directMatch = /^(_[a-zA-Z0-9]{12}|S?[0-9\-]{23})$/.exec(trimmed);
+        // 1. Direct script ID (e.g. _xxxxxxxxxxxx or S12345-67890-... or 12345-67890-...)
+        const directMatch = /^(_[a-zA-Z0-9]{10,14}|S?[0-9\-]{20,26})$/.exec(trimmed);
         if (directMatch) return directMatch[1];
 
         // 2. Official micro:bit URLs (standard or hash route)
-        const mbMatch = /(?:makecode\.microbit\.org|microbit\.org)\/(?:#pub:|\/)?(_[a-zA-Z0-9]{12}|S?[0-9\-]{23})/i.exec(trimmed);
+        const mbMatch = /(?:makecode\.microbit\.org|microbit\.org)\/(?:#pub:|\/)?(_[a-zA-Z0-9]{10,14}|S?[0-9\-]{20,26})/i.exec(trimmed);
         if (mbMatch) return mbMatch[1];
 
         return origParseScriptId ? origParseScriptId(uri) : undefined;
@@ -176,6 +213,7 @@ function installScriptIdHook() {
 // Handle external micro:bit project imports if opened via URL hash or query parameter
 async function handleExternalImportAsync(pv: any) {
     if (typeof window === "undefined" || !window.location) return;
+    ensureCloudApiRoot();
     const hash = window.location.hash || "";
     const search = window.location.search || "";
 
@@ -184,31 +222,21 @@ async function handleExternalImportAsync(pv: any) {
 
     let scriptId: string | undefined;
 
+    const cloud = (pxt as any).Cloud;
     if (importUrl) {
-        scriptId = pxt.Cloud.parseScriptId(importUrl);
+        scriptId = cloud?.parseScriptId ? cloud.parseScriptId(importUrl) : undefined;
     } else if (hash.startsWith("#pub:") || hash.startsWith("#import:")) {
         const rawArg = hash.replace(/^#(pub|import):/, "");
-        scriptId = pxt.Cloud.parseScriptId(rawArg) || rawArg;
+        scriptId = (cloud?.parseScriptId ? cloud.parseScriptId(rawArg) : undefined) || rawArg;
     }
 
-    if (scriptId && /^(_[a-zA-Z0-9]{12}|S?[0-9\-]{23})$/.test(scriptId)) {
+    if (scriptId && /^(_[a-zA-Z0-9]{10,14}|S?[0-9\-]{20,26})$/.test(scriptId)) {
         pxt.BrowserUtils.changeHash("");
         if (pv.showLoading) pv.showLoading("importing", "Loading micro:bit project...");
         try {
-            const res = await (pxt.Cloud as any).privateGetAsync(scriptId, true);
-            if (res && res.text) {
-                const files = JSON.parse(res.text);
-                const header: any = {
-                    target: pxt.appTarget.id,
-                    targetVersion: pxt.appTarget.versions?.target,
-                    editor: res.editor || pxt.BLOCKS_PROJECT_NAME,
-                    name: res.name || "microbit project",
-                    meta: {},
-                    pubId: scriptId,
-                    pubCurrent: true
-                };
-                const ws = (pxt as any).workspace;
-                const installed = await ws.installAsync(header, files);
+            const ws = (pxt as any).workspace;
+            if (ws && ws.installByIdAsync) {
+                const installed = await ws.installByIdAsync(scriptId);
                 await pv.loadHeaderAsync(installed, null);
             }
         } catch (err) {
@@ -221,6 +249,7 @@ async function handleExternalImportAsync(pv: any) {
 }
 
 // Run immediately when editor extension loads
+ensureCloudApiRoot();
 applyGithubIoMasking();
 installPrepareConfigHook();
 installWorkspaceHooks();
@@ -228,6 +257,7 @@ installScriptIdHook();
 
 pxt.editor.initExtensionsAsync = function (opts: pxt.editor.ExtensionOptions): Promise<pxt.editor.ExtensionResult> {
     pxt.debug('loading microbit target extensions...');
+    ensureCloudApiRoot();
     applyGithubIoMasking();
     installPrepareConfigHook();
     installWorkspaceHooks();

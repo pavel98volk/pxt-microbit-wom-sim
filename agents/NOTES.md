@@ -262,14 +262,14 @@ See [sim/public/sprites/README.md](file:///home/tresspass/Projects/pxt-microbit-
 - On standard `makecode.microbit.org`, these extensions are not bundled; they must be declared as GitHub dependencies (`github:YahboomTechnology/...`).
 - Conversely, projects created on or exported from `makecode.microbit.org` reference GitHub URLs. If loaded into this custom simulator without interception, MakeCode would attempt to fetch them into `pxt_modules/`, causing duplicate identifier collisions, network failures on GitHub Pages, and bypassing the local simulator hooks.
 
-### 7.2 Outbound: Injecting GitHub Extension References into `.hex` and `#project:` Payloads
-1. **Declarative Git Descriptors**: Each bundled directory contains `.git.json` declaring its GitHub repo:
-   - `libs/Module-World/.git.json` -> `YahboomTechnology/Module-World#master`
-   - `libs/module_world_color/.git.json` -> `YahboomTechnology/module_world_color#master`
-   - `libs/tm1650/.git.json` -> `YahboomTechnology/tm1650#master`
+### 7.2 Outbound: Injecting GitHub Extension References into `.hex`
+1. **Declarative Git Descriptors**: Each bundled directory contains `.git.json` declaring its GitHub repo (without hardcoding `#master` so MakeCode resolves the repository's default branch or release tags):
+   - `libs/Module-World/.git.json` -> `YahboomTechnology/Module-World`
+   - `libs/module_world_color/.git.json` -> `YahboomTechnology/module_world_color`
+   - `libs/tm1650/.git.json` -> `YahboomTechnology/tm1650`
 2. **Runtime Prepare-Config Hook in `editor/extension.tsx`**:
-   - `pxt.MainPackage.prototype.prepareConfigToBePublished` is hooked. When generating embedded project metadata for `.hex` builds, `#project:<base64>` links, or cloud export, any dependency matching `Module-World`, `module_world_color`, or `tm1650` is mapped to its canonical GitHub slug (`github:YahboomTechnology/...#master`).
-   - Standard `makecode.microbit.org` reads this metadata upon `.hex` drop or project import, resolves the GitHub dependencies, downloads the packages into `pxt_modules/`, and compiles with all blocks intact.
+   - `pxt.MainPackage.prototype.prepareConfigToBePublished`: Maps dependencies matching `Module-World`, `module_world_color`, or `tm1650` to `github:YahboomTechnology/...`.
+   - When `makecode.microbit.org` imports the `.hex`, its configuration contains standard GitHub repository references (`github:YahboomTechnology/...`).
 
 ### 7.3 Inbound: Intercepting and Normalizing to Bundled Packages
 1. **Universal Funnel Interception via `pxt.workspace.installAsync` & `getTextAsync`**:
@@ -278,12 +278,20 @@ See [sim/public/sprites/README.md](file:///home/tresspass/Projects/pxt-microbit-
    - Any cached `pxt_modules/(Module-World|module_world_color|tm1650)/*` entries are purged from the project file tree so they do not shadow or conflict with the bundled files in `libs/`.
    - As a result, the simulator always executes the local `libs/` TypeScript code with full `control.dmesg` visual instrumentation, with zero network calls to GitHub.
 
-### 7.4 Importing Links Generated via `microbit.org`
-1. **`pxt.Cloud.parseScriptId` Patch**:
-   - Extended to parse script IDs from `https://makecode.microbit.org/_<id>`, `https://makecode.microbit.org/#pub:_<id>`, `https://microbit.org/...`, and bare script IDs (`_<id>` or 23-digit IDs).
+### 7.4 Importing Links Generated via `microbit.org` & GitHub Pages Hosted Boot
+1. **Early Bootstrap & `pxt.Cloud.apiRoot` in `docfiles/apptrackingweb.html`**:
+   - On GitHub Pages (`*.github.io`), `pxt.BrowserUtils.isLocalHost()` is false, causing `pxtlib.js` by default to initialize `Cloud.apiRoot = "/api/"`.
+   - On a page load with `#pub:<id>`, `main.js` parses the hash and immediately triggers `pxt.workspace.installByIdAsync(id)` -> `Cloud.privateGetAsync(id)` during startup, *long before* `editor.js` is fetched or mounted. Therefore, setting `Cloud.apiRoot` in `editor/extension.tsx` runs too late for initial page boot!
+   - To solve this, `docfiles/apptrackingweb.html` (which is included in `index.html` before `pxtapp.js` and `main.js`) defines `Object.defineProperty(window.pxt.Cloud, "apiRoot", ...)` with a getter/setter that pins `apiRoot` to `"https://www.makecode.com/api/"`, and wraps `window.fetch` and `XMLHttpRequest.prototype.open` to rewrite any root-relative `/api/...` or `${origin}/api/...` calls to `https://www.makecode.com/api/...`.
+2. **Home Screen Galleries Hidden on GitHub Pages**:
+   - Root-relative `/static/...` gallery images 404 on GitHub Pages (repo path dropped). Instead of rewriting URLs, `hideHomeScreenGalleries()` in `editor/extension.tsx` (`*.github.io` only) injects CSS hiding `.getting-started-segment.hero` and `.ui.segment.gallerysegment:not(.search-segment):not(.mystuff-segment)` (one segment per gallery; `mystuff-segment` is My Projects and must stay). `hideCloudProjectsCard()` hides `.cloudprojectscard` on ALL hosts.
+   - Do NOT try to strip them via JS (deleting `appTheme.homeScreenHero*`, wrapping `pxt.targetConfigAsync`, editing the cached `targetconfig`): the home screen renders / the `target-config` data cache fills before the extension loads, so this had no effect (verified).
+   - `docfiles/apptrackingweb.html` only rewrites `/api/...` calls; `docs/hero-banner.md` and `pxtarget.json` keep the original `/static/...` image URLs.
+3. **`pxt.Cloud.parseScriptId` Patch**:
+   - Extended to parse script IDs from `https://makecode.microbit.org/_<id>`, `https://makecode.microbit.org/S...`, `https://makecode.microbit.org/#pub:_<id>`, `https://microbit.org/...`, and bare script IDs (`_<id>` or 20-26 char `S...` IDs).
    - Pasting official share links into the standard MakeCode *Import URL...* dialog works out-of-the-box.
-2. **Hash & Query Parameter Boot Handler (`handleExternalImportAsync`)**:
-   - If the custom simulator is loaded with `#pub:_<id>`, `#import:_<id>`, or `?import=https://makecode.microbit.org/_<id>`, the script ID is parsed, the project text is fetched via `pxt.Cloud.privateGetAsync(scriptId, true)`, passed through the sanitized `installAsync`, and loaded directly into the workspace.
+4. **Hash & Query Parameter Boot Handler (`handleExternalImportAsync`)**:
+   - If the custom simulator is loaded with `#pub:_<id>`, `#import:_<id>`, or `?import=https://makecode.microbit.org/...`, the script ID is parsed and imported via `pxt.workspace.installByIdAsync(scriptId)`, flowing through the sanitized `installAsync` pipeline.
 
 
 
