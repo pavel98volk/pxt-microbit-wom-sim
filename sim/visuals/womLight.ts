@@ -4,6 +4,11 @@ namespace pxsim.visuals {
     export class WomLightModule extends WomModuleBase {
         private lightLevel = 500;
         private glowCircle: SVGCircleElement;
+        private readoutEl: HTMLSpanElement;
+        private sliderEl: HTMLInputElement;
+        private decKey: string | null = null;
+        private incKey: string | null = null;
+        private keyCarry = 0;
 
         constructor(pins: string[]) {
             super({
@@ -31,6 +36,7 @@ namespace pxsim.visuals {
             label.textContent = "Light";
             const readout = document.createElement("span");
             readout.textContent = String(this.lightLevel);
+            this.readoutEl = readout;
             header.appendChild(label);
             header.appendChild(readout);
 
@@ -40,20 +46,69 @@ namespace pxsim.visuals {
             slider.max = "1023";
             slider.value = String(this.lightLevel);
             slider.style.cssText = "width:100%;height:14px;margin:0;cursor:pointer;";
+            this.sliderEl = slider;
 
             slider.addEventListener("input", () => {
-                this.lightLevel = parseInt(slider.value, 10) || 0;
-                readout.textContent = String(this.lightLevel);
-                this.glowCircle.setAttribute("opacity", String((this.lightLevel / 1023) * 0.85));
-                this.setBadgeText(String(this.lightLevel), "#facc15");
-                this.syncPinState();
+                this.setLightLevel(parseInt(slider.value, 10) || 0);
             });
 
             container.appendChild(header);
             container.appendChild(slider);
 
+            this.decKey = this.requestKey();
+            this.incKey = this.requestKey();
+            this.addKeyBadge(28, 84, this.decKey, { hint: "−" });
+            this.addKeyBadge(120, 84, this.incKey, { hint: "+" });
+
             this.setBadgeText(String(this.lightLevel), "#facc15");
             this.syncPinState();
+        }
+
+        private setLightLevel(val: number): void {
+            const clamped = Math.max(0, Math.min(1023, Math.round(val)));
+            this.lightLevel = clamped;
+            this.sliderEl.value = String(clamped);
+            this.readoutEl.textContent = String(clamped);
+            this.glowCircle.setAttribute("opacity", String((clamped / 1023) * 0.85));
+            this.setBadgeText(String(clamped), "#facc15");
+            this.syncPinState();
+            if (typeof runtime !== "undefined" && runtime) {
+                runtime.queueDisplayUpdate();
+            }
+        }
+
+        public onKeyDown(key: string): void {
+            if (this.decKey && key === this.decKey) {
+                this.keyCarry = 0;
+                this.setLightLevel(this.lightLevel - 8);
+            } else if (this.incKey && key === this.incKey) {
+                this.keyCarry = 0;
+                this.setLightLevel(this.lightLevel + 8);
+            }
+        }
+
+        public onKeyTick(
+            heldKeys: ReadonlySet<string>,
+            dtSec: number,
+            getHoldMs: (key: string) => number
+        ): void {
+            const decHeld = !!(this.decKey && heldKeys.has(this.decKey) && getHoldMs(this.decKey) > 120);
+            const incHeld = !!(this.incKey && heldKeys.has(this.incKey) && getHoldMs(this.incKey) > 120);
+            if (decHeld === incHeld) {
+                this.keyCarry = 0;
+                return;
+            }
+            const dir = incHeld ? 1 : -1;
+            this.keyCarry += dir * 320 * dtSec;
+            const step = this.keyCarry >= 0 ? Math.floor(this.keyCarry) : Math.ceil(this.keyCarry);
+            if (step !== 0) {
+                this.keyCarry -= step;
+                this.setLightLevel(this.lightLevel + step);
+            }
+        }
+
+        public onKeyboardModeDisabled(): void {
+            this.keyCarry = 0;
         }
 
         private syncPinState(): void {

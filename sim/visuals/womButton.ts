@@ -4,6 +4,9 @@ namespace pxsim.visuals {
     export class WomButtonModule extends WomModuleBase {
         /** True when button is currently pressed down (active-low -> 0) */
         private isPressed = false;
+        private isMousePressed = false;
+        private isKeyPressed = false;
+        private assignedKey: string | null = null;
         private shadowCircle: SVGCircleElement;
 
         constructor(pins: string[]) {
@@ -24,14 +27,46 @@ namespace pxsim.visuals {
             this.shadowCircle = this.addCircleOverlay(74, 72, 28, "#000000", 0.45);
             this.setBadgeText("Released", "#64748b");
 
+            this.assignedKey = this.requestKey();
+            this.addKeyBadge(26, 24, this.assignedKey);
+
             this.bindPress(this.element, (pressed) => {
-                this.isPressed = pressed;
-                this.shadowCircle.setAttribute("opacity", pressed ? "1" : "0");
-                this.setBadgeText(pressed ? "Pressed" : "Released", pressed ? "#ef4444" : "#64748b");
-                this.syncPinState();
+                this.isMousePressed = pressed;
+                this.refreshPressedState();
             });
 
             this.syncPinState();
+        }
+
+        private refreshPressedState(): void {
+            this.isPressed = this.isMousePressed || this.isKeyPressed;
+            this.shadowCircle.setAttribute("opacity", this.isPressed ? "1" : "0");
+            this.setBadgeText(this.isPressed ? "Pressed" : "Released", this.isPressed ? "#ef4444" : "#64748b");
+            this.syncPinState();
+            if (typeof runtime !== "undefined" && runtime) {
+                runtime.queueDisplayUpdate();
+            }
+        }
+
+        public onKeyDown(key: string): void {
+            if (this.assignedKey && key === this.assignedKey && !this.isKeyPressed) {
+                this.isKeyPressed = true;
+                this.refreshPressedState();
+            }
+        }
+
+        public onKeyUp(key: string): void {
+            if (this.assignedKey && key === this.assignedKey && this.isKeyPressed) {
+                this.isKeyPressed = false;
+                this.refreshPressedState();
+            }
+        }
+
+        public onKeyboardModeDisabled(): void {
+            if (this.isKeyPressed) {
+                this.isKeyPressed = false;
+                this.refreshPressedState();
+            }
         }
 
         private syncPinState(): void {

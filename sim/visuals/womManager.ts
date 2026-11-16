@@ -56,6 +56,399 @@ namespace pxsim.visuals {
         getWirePads(): WomWirePad[];
         /** Called whenever board state updates or dmesg arrives */
         updateState?(): void;
+        /** Show or hide keyboard shortcut overlays on this module */
+        setKeyboardModeVisible?(visible: boolean): void;
+        /** Update visual highlight for an assigned key badge when pressed/released */
+        setKeyBadgePressed?(key: string, pressed: boolean): void;
+        /** Keyboard control hooks (active only in keyboard mode) */
+        onKeyDown?(key: string): void;
+        onKeyUp?(key: string): void;
+        onKeyTick?(heldKeys: ReadonlySet<string>, dtSec: number, getHoldMs: (key: string) => number): void;
+        onKeyboardModeDisabled?(): void;
+        /** Clean up resources (e.g. return allocated keys to the pool) */
+        dispose?(): void;
+    }
+
+    export interface WomKeyBadgeOptions {
+        size?: number;
+        accentColor?: string;
+        hint?: string;
+        matchKey?: string;
+    }
+
+    export interface WomJoystickKeyBinding {
+        slot: 0 | 1;
+        up: string;
+        down: string;
+        left: string;
+        right: string;
+        labels: { up: string; down: string; left: string; right: string };
+    }
+
+    /**
+     * Singleton managing the shared keyboard shortcut pool, keyboard mode toggle state,
+     * and concurrent multi-key press-and-hold dispatch across WoM simulator modules.
+     */
+    export class WomKeyboardManager {
+        private static instance: WomKeyboardManager | null = null;
+
+        // W, A, S, D are reserved exclusively for the 2nd Rocker (joystick) instance
+        private static readonly KEY_POOL: string[] = [
+            "Q", "E", "R", "T", "Y", "U", "I", "O", "P",
+            "F", "G", "H", "J", "K", "L",
+            "Z", "X", "C", "V", "B", "N", "M",
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "0"
+        ];
+
+        private inUseKeys: { [key: string]: boolean } = {};
+        private joystickSlotInUse: [boolean, boolean] = [false, false];
+        private active = false;
+        private heldKeys: Set<string> = new Set();
+        private keyDownTimestamps: { [key: string]: number } = {};
+        private tickAnimId: number | null = null;
+        private lastTickTime = 0;
+        private listenersAttached = false;
+
+        private constructor() {
+            this.ensureListeners();
+        }
+
+        public static getInstance(): WomKeyboardManager {
+            if (!WomKeyboardManager.instance) {
+                WomKeyboardManager.instance = new WomKeyboardManager();
+            }
+            return WomKeyboardManager.instance;
+        }
+
+        /**
+         * Allocate the next available key from the shared pool and mark it as in use.
+         */
+        public assign_key(): string | null {
+            for (const k of WomKeyboardManager.KEY_POOL) {
+                if (!this.inUseKeys[k]) {
+                    this.inUseKeys[k] = true;
+                    return k;
+                }
+            }
+            return null;
+        }
+
+        /**
+         * Return an allocated key back to the shared pool.
+         */
+        public return_key(key: string | null | undefined): void {
+            if (!key) return;
+            delete this.inUseKeys[key];
+            if (this.heldKeys.has(key)) {
+                this.heldKeys.delete(key);
+                delete this.keyDownTimestamps[key];
+            }
+        }
+
+        /**
+         * Reserve directional keys for a Rocker (joystick) instance:
+         * 1st instance gets Arrow keys, 2nd gets WASD, 3rd+ gets null (no keyboard control).
+         */
+        public assignJoystickKeys(): WomJoystickKeyBinding | null {
+            if (!this.joystickSlotInUse[0]) {
+                this.joystickSlotInUse[0] = true;
+                return {
+                    slot: 0,
+                    up: "ArrowUp",
+                    down: "ArrowDown",
+                    left: "ArrowLeft",
+                    right: "ArrowRight",
+                    labels: { up: "↑", down: "↓", left: "←", right: "→" }
+                };
+            }
+            if (!this.joystickSlotInUse[1]) {
+                this.joystickSlotInUse[1] = true;
+                return {
+                    slot: 1,
+                    up: "W",
+                    down: "S",
+                    left: "A",
+                    right: "D",
+                    labels: { up: "W", down: "S", left: "A", right: "D" }
+                };
+            }
+            return null;
+        }
+
+        /**
+         * Release a Rocker (joystick) key binding slot when the module is removed.
+         */
+        public returnJoystickKeys(binding: WomJoystickKeyBinding | null | undefined): void {
+            if (!binding) return;
+            this.joystickSlotInUse[binding.slot] = false;
+            for (const k of [binding.up, binding.down, binding.left, binding.right]) {
+                if (this.heldKeys.has(k)) {
+                    this.heldKeys.delete(k);
+                    delete this.keyDownTimestamps[k];
+                }
+            }
+        }
+
+        /**
+         * Clear all allocated keys and held-key state (e.g. on simulator restart).
+         */
+        public resetPool(): void {
+            this.inUseKeys = {};
+            this.joystickSlotInUse = [false, false];
+            this.heldKeys.clear();
+            this.keyDownTimestamps = {};
+            this.stopTickLoop();
+        }
+
+        public isActive(): boolean {
+            return this.active;
+        }
+
+        public setKeyboardMode(enabled: boolean): void {
+            this.ensureListeners();
+            if (this.active === enabled) {
+                const mgr = WomModuleManager.getActive();
+                if (mgr) mgr.updateKeyboardButtonVisual();
+                return;
+            }
+            this.active = enabled;
+            if (!enabled) {
+                this.releaseAllHeldKeys();
+                this.stopTickLoop();
+            }
+            const mgr = WomModuleManager.getActive();
+            if (mgr) {
+                mgr.syncKeyboardMode(enabled);
+            }
+        }
+
+        public toggleKeyboardMode(): void {
+            this.setKeyboardMode(!this.active);
+        }
+
+        private ensureListeners(): void {
+            if (this.listenersAttached || typeof window === "undefined") return;
+            this.listenersAttached = true;
+
+            const onKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e);
+            const onKeyUp = (e: KeyboardEvent) => this.handleKeyUp(e);
+            const onBlur = () => this.handleWindowBlur();
+            const onVisibilityChange = () => {
+                if (typeof document !== "undefined" && document.hidden) {
+                    this.releaseAllHeldKeys();
+                }
+            };
+
+            window.addEventListener("keydown", onKeyDown, true);
+            window.addEventListener("keyup", onKeyUp, true);
+            window.addEventListener("blur", onBlur);
+            if (typeof document !== "undefined") {
+                document.addEventListener("visibilitychange", onVisibilityChange);
+            }
+
+            try {
+                if (window.parent && window.parent !== window && window.parent.document) {
+                    window.parent.addEventListener("keydown", onKeyDown, true);
+                    window.parent.addEventListener("keyup", onKeyUp, true);
+                    window.parent.addEventListener("blur", onBlur);
+                }
+            } catch (_) {
+                // Ignore cross-origin parent iframe restrictions
+            }
+        }
+
+        private normalizeEventKey(e: KeyboardEvent): string | null {
+            if (
+                e.key === "ArrowUp" ||
+                e.key === "ArrowDown" ||
+                e.key === "ArrowLeft" ||
+                e.key === "ArrowRight"
+            ) {
+                return e.key;
+            }
+            if (
+                e.code === "ArrowUp" ||
+                e.code === "ArrowDown" ||
+                e.code === "ArrowLeft" ||
+                e.code === "ArrowRight"
+            ) {
+                return e.code;
+            }
+            if (e.code) {
+                if (/^Key([A-Z])$/.test(e.code)) {
+                    return e.code.substring(3);
+                }
+                if (/^Digit([0-9])$/.test(e.code)) {
+                    return e.code.substring(5);
+                }
+                if (/^Numpad([0-9])$/.test(e.code)) {
+                    return e.code.substring(6);
+                }
+            }
+            if (e.key && e.key.length === 1) {
+                return e.key.toUpperCase();
+            }
+            return null;
+        }
+
+        private isIgnoredTarget(target: EventTarget | null): boolean {
+            if (!target) return false;
+            const el = target as any;
+            const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+            if (tag === "TEXTAREA" || tag === "SELECT") return true;
+            if (tag === "INPUT") {
+                const inputType = typeof el.type === "string" ? el.type.toLowerCase() : "text";
+                if (
+                    inputType !== "range" &&
+                    inputType !== "button" &&
+                    inputType !== "checkbox" &&
+                    inputType !== "radio"
+                ) {
+                    return true;
+                }
+            }
+            if (el.isContentEditable) return true;
+            if (typeof el.closest === "function") {
+                if (el.closest(".monaco-editor, [contenteditable='true']")) return true;
+            }
+            return false;
+        }
+
+        private isArrowKey(key: string): boolean {
+            return (
+                key === "ArrowUp" ||
+                key === "ArrowDown" ||
+                key === "ArrowLeft" ||
+                key === "ArrowRight"
+            );
+        }
+
+        private isKeyRelevant(key: string): boolean {
+            if (this.inUseKeys[key]) return true;
+            if (this.joystickSlotInUse[0] && this.isArrowKey(key)) return true;
+            if (this.joystickSlotInUse[1] && (key === "W" || key === "A" || key === "S" || key === "D")) return true;
+            return false;
+        }
+
+        private handleKeyDown(e: KeyboardEvent): void {
+            if (!this.active) return;
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
+            if (typeof runtime !== "undefined" && runtime && runtime.dead) return;
+            if (this.isIgnoredTarget(e.target)) return;
+
+            const key = this.normalizeEventKey(e);
+            if (!key) return;
+
+            if (!this.isKeyRelevant(key)) return;
+            const mgr = WomModuleManager.getActive();
+
+            e.preventDefault();
+            e.stopPropagation();
+
+            if (!this.heldKeys.has(key)) {
+                this.heldKeys.add(key);
+                this.keyDownTimestamps[key] = performance.now();
+                if (mgr) {
+                    mgr.setKeyBadgePressed(key, true);
+                    mgr.dispatchKeyDown(key);
+                }
+                this.ensureTickLoop();
+            }
+        }
+
+        private handleKeyUp(e: KeyboardEvent): void {
+            if (!this.active && this.heldKeys.size === 0) return;
+
+            const key = this.normalizeEventKey(e);
+            if (!key || !this.heldKeys.has(key)) return;
+
+            this.heldKeys.delete(key);
+            delete this.keyDownTimestamps[key];
+
+            const mgr = WomModuleManager.getActive();
+            if (mgr) {
+                mgr.setKeyBadgePressed(key, false);
+                mgr.dispatchKeyUp(key);
+            }
+
+            if (this.heldKeys.size === 0) {
+                this.stopTickLoop();
+            }
+        }
+
+        private handleWindowBlur(): void {
+            if (!this.active || this.heldKeys.size === 0) return;
+            setTimeout(() => {
+                let hasFocus = typeof document !== "undefined" && document.hasFocus();
+                if (!hasFocus) {
+                    try {
+                        if (window.parent && window.parent !== window && window.parent.document) {
+                            hasFocus = window.parent.document.hasFocus();
+                        }
+                    } catch (_) {}
+                }
+                if (!hasFocus) {
+                    this.releaseAllHeldKeys();
+                }
+            }, 0);
+        }
+
+        private releaseAllHeldKeys(): void {
+            if (this.heldKeys.size === 0) return;
+            const keysToRelease = Array.from(this.heldKeys);
+            this.heldKeys.clear();
+            this.keyDownTimestamps = {};
+            this.stopTickLoop();
+            const mgr = WomModuleManager.getActive();
+            if (mgr) {
+                for (const key of keysToRelease) {
+                    mgr.setKeyBadgePressed(key, false);
+                    mgr.dispatchKeyUp(key);
+                }
+            }
+        }
+
+        private ensureTickLoop(): void {
+            if (this.tickAnimId !== null) return;
+            this.lastTickTime = performance.now();
+
+            const step = (now: number) => {
+                if (!this.active || this.heldKeys.size === 0) {
+                    this.tickAnimId = null;
+                    return;
+                }
+                if (typeof runtime !== "undefined" && runtime && runtime.dead) {
+                    this.releaseAllHeldKeys();
+                    return;
+                }
+                const dtSec = Math.min(0.1, Math.max(0.001, (now - this.lastTickTime) / 1000));
+                this.lastTickTime = now;
+
+                const mgr = WomModuleManager.getActive();
+                if (mgr) {
+                    const getHoldMs = (k: string) => {
+                        const downTime = this.keyDownTimestamps[k];
+                        return downTime !== undefined ? now - downTime : 0;
+                    };
+                    mgr.dispatchKeyTick(this.heldKeys, dtSec, getHoldMs);
+                }
+
+                if (this.active && this.heldKeys.size > 0) {
+                    this.tickAnimId = requestAnimationFrame(step);
+                } else {
+                    this.tickAnimId = null;
+                }
+            };
+
+            this.tickAnimId = requestAnimationFrame(step);
+        }
+
+        private stopTickLoop(): void {
+            if (this.tickAnimId !== null) {
+                cancelAnimationFrame(this.tickAnimId);
+                this.tickAnimId = null;
+            }
+        }
     }
 
     export type WomModuleFactory = (pins: string[], args: string[]) => IWomModule;
@@ -180,6 +573,9 @@ namespace pxsim.visuals {
         protected spriteEl: SVGImageElement | null = null;
         protected overlayGroup: SVGGElement;
         protected statusText: SVGTextElement;
+        protected keyOverlayGroup: SVGGElement;
+        protected allocatedKeys: string[] = [];
+        private keyBadgeRects: { [matchKey: string]: SVGRectElement[] } = {};
 
         constructor(opts: WomModuleOptions) {
             this.moduleType = opts.moduleType;
@@ -243,6 +639,11 @@ namespace pxsim.visuals {
                 style: "pointer-events: none; user-select: none;"
             });
             this.setBadgeText();
+
+            this.keyOverlayGroup = <SVGGElement>svg.child(this.element, "g", {
+                class: "wom-key-overlay-layer",
+                style: `pointer-events: none; user-select: none; display: ${WomKeyboardManager.getInstance().isActive() ? "" : "none"};`
+            });
         }
 
         private getDefaultSpriteBounds(): { x: number; y: number; width: number; height: number } {
@@ -457,6 +858,145 @@ namespace pxsim.visuals {
             });
         }
 
+        /** Request an available key from the shared keyboard manager pool */
+        protected requestKey(): string | null {
+            const key = WomKeyboardManager.getInstance().assign_key();
+            if (key) {
+                this.allocatedKeys.push(key);
+            }
+            return key;
+        }
+
+        /** Render a white rounded-square keyboard shortcut badge in the module's key overlay layer */
+        protected addKeyBadge(
+            cx: number,
+            cy: number,
+            keySymbol: string | null,
+            opts?: WomKeyBadgeOptions
+        ): SVGGElement | null {
+            if (!keySymbol || !this.keyOverlayGroup) return null;
+            const size = opts && opts.size ? opts.size : (opts && opts.hint ? 22 : 20);
+            const half = size / 2;
+            const matchKey = (opts && opts.matchKey) || keySymbol;
+
+            const g = <SVGGElement>svg.child(this.keyOverlayGroup, "g", {
+                class: "wom-key-badge",
+                transform: `translate(${cx}, ${cy})`,
+                style: "pointer-events: none; user-select: none;"
+            });
+
+            const rect = <SVGRectElement>svg.child(g, "rect", {
+                x: -half,
+                y: -half,
+                width: size,
+                height: size,
+                rx: 4,
+                ry: 4,
+                fill: "#ffffff",
+                stroke: "#475569",
+                "stroke-width": 1.6,
+                style: "filter: drop-shadow(0px 1px 2px rgba(0,0,0,0.45));"
+            });
+
+            if (!this.keyBadgeRects[matchKey]) {
+                this.keyBadgeRects[matchKey] = [];
+            }
+            this.keyBadgeRects[matchKey].push(rect);
+
+            if (opts && opts.accentColor) {
+                svg.child(g, "rect", {
+                    x: -half + 2.5,
+                    y: half - 3.6,
+                    width: size - 5,
+                    height: 2.2,
+                    rx: 1,
+                    fill: opts.accentColor
+                });
+            }
+
+            const hasHint = !!(opts && opts.hint);
+            const hasAccent = !!(opts && opts.accentColor);
+            const isArrow = keySymbol === "↑" || keySymbol === "↓" || keySymbol === "←" || keySymbol === "→";
+
+            const text = <SVGTextElement>svg.child(g, "text", {
+                x: hasHint ? -1.5 : 0,
+                y: hasAccent ? 2.5 : hasHint ? 4.5 : 4,
+                "text-anchor": "middle",
+                fill: "#1e293b",
+                "font-family": "monospace, sans-serif",
+                "font-size": isArrow ? "12.5px" : (keySymbol.length > 1 ? "9.5px" : "11.5px"),
+                "font-weight": "bold"
+            });
+            text.textContent = keySymbol;
+
+            if (hasHint) {
+                const hintText = <SVGTextElement>svg.child(g, "text", {
+                    x: half - 4.5,
+                    y: -half + 7.5,
+                    "text-anchor": "middle",
+                    fill: "#64748b",
+                    "font-family": "monospace, sans-serif",
+                    "font-size": "9px",
+                    "font-weight": "bold"
+                });
+                hintText.textContent = opts!.hint!;
+            }
+
+            if (this.keyOverlayGroup.parentNode === this.element) {
+                this.element.appendChild(this.keyOverlayGroup);
+            }
+            return g;
+        }
+
+        /** Toggle visibility of keyboard shortcut overlays on this module */
+        public setKeyboardModeVisible(visible: boolean): void {
+            if (!this.keyOverlayGroup) return;
+            this.keyOverlayGroup.style.display = visible ? "" : "none";
+            if (!visible) {
+                for (const k of Object.keys(this.keyBadgeRects)) {
+                    for (const rect of this.keyBadgeRects[k]) {
+                        rect.setAttribute("fill", "#ffffff");
+                        rect.setAttribute("stroke", "#475569");
+                    }
+                }
+            }
+        }
+
+        /** Visually highlight or unhighlight a key badge matching `key` */
+        public setKeyBadgePressed(key: string, pressed: boolean): void {
+            const rects = this.keyBadgeRects[key];
+            if (!rects) return;
+            for (const rect of rects) {
+                rect.setAttribute("fill", pressed ? "#dcfce7" : "#ffffff");
+                rect.setAttribute("stroke", pressed ? "#16a34a" : "#475569");
+            }
+        }
+
+        public onKeyDown(key: string): void {
+            // Optional hook for subclasses
+        }
+
+        public onKeyUp(key: string): void {
+            // Optional hook for subclasses
+        }
+
+        public onKeyTick(heldKeys: ReadonlySet<string>, dtSec: number, getHoldMs: (key: string) => number): void {
+            // Optional hook for subclasses
+        }
+
+        public onKeyboardModeDisabled(): void {
+            // Optional hook for subclasses
+        }
+
+        /** Return all allocated keys back to the shared pool */
+        public dispose(): void {
+            const km = WomKeyboardManager.getInstance();
+            for (const key of this.allocatedKeys) {
+                km.return_key(key);
+            }
+            this.allocatedKeys = [];
+        }
+
         public updateState(): void {
             // Optional hook for subclasses
         }
@@ -563,6 +1103,8 @@ namespace pxsim.visuals {
             }
         }
 
+        private static activeManager: WomModuleManager | null = null;
+
         /**
          * Initialize WoM support on a DalBoard instance.
          * Called from DalBoard.initAsync(this) in sim/dalboard.ts.
@@ -573,18 +1115,42 @@ namespace pxsim.visuals {
                 (pxsim.pins as any).edgeConnectorSoundDisabled = false;
             }
             let mgr = (b as any).womManager as WomModuleManager;
+            if (WomModuleManager.activeManager && WomModuleManager.activeManager !== mgr) {
+                WomModuleManager.activeManager.clearAllModules();
+            }
             if (!mgr) {
                 mgr = new WomModuleManager(b);
                 (b as any).womManager = mgr;
                 b.updateSubscribers.push(() => mgr.updateAllModules());
             } else {
+                mgr.clearAllModules();
                 mgr.boardInstance = b;
                 mgr.rootGroup = null;
                 mgr.speakerGroup = null;
+                mgr.keyboardBtnGroup = null;
+                mgr.keyboardBtnRect = null;
+                mgr.keyboardBtnFrame = null;
+                mgr.keyboardBtnKeys = [];
                 if ((b as any).hasAudioHeadphone) mgr.audioPinConfigured = true;
             }
+            WomModuleManager.activeManager = mgr;
+            WomKeyboardManager.getInstance().resetPool();
+            WomKeyboardManager.getInstance().setKeyboardMode(false);
+            mgr.ensureContainers();
+            mgr.renderKeyboardModeButton();
             mgr.updateAudioSpeakerIcon();
+            mgr.updateViewBox();
             return mgr;
+        }
+
+        public static getActive(): WomModuleManager | undefined {
+            if (typeof board === "function") {
+                const b = board();
+                if (b && (b as any).womManager) {
+                    return (b as any).womManager as WomModuleManager;
+                }
+            }
+            return WomModuleManager.activeManager || undefined;
         }
 
         public static get(b?: DalBoard): WomModuleManager | undefined {
@@ -784,15 +1350,23 @@ namespace pxsim.visuals {
         private modulesGroup: SVGGElement | null = null;
         private warningGroup: SVGGElement | null = null;
         private speakerGroup: SVGGElement | null = null;
+        private keyboardBtnGroup: SVGGElement | null = null;
+        private keyboardBtnRect: SVGRectElement | null = null;
+        private keyboardBtnFrame: SVGRectElement | null = null;
+        private keyboardBtnKeys: SVGRectElement[] = [];
 
         /** Canonical pinKey (e.g. "P0,P1") -> spawned module */
         private modulesByPinKey: { [pinKey: string]: IWomModule } = {};
+        /** Canonical pinKey -> wire container group */
+        private wiresByPinKey: { [pinKey: string]: SVGGElement } = {};
+        /** Canonical pinKey -> occupied grid slot */
+        private moduleSlotByPinKey: { [pinKey: string]: { row: number; col: number; colSpan: 1 | 2; rowSpan: 1 | 2 } } = {};
         /** Individual pin name (e.g. "P0") -> spawned module owning that pin */
         private pinOwner: { [pinName: string]: IWomModule } = {};
         /** 2D occupancy grid: occupied[row][col] */
         private occupied: boolean[][] = [];
         private warningsShown: { [msg: string]: boolean } = {};
-        private lastPostedHeight = 430;
+        private lastPostedHeight = 408;
 
         /** Audio pin tracking (speaker icon + conflict check) */
         private audioPinConfigured: boolean = false;
@@ -858,7 +1432,154 @@ namespace pxsim.visuals {
             if (!this.speakerGroup || !svgEl.contains(this.speakerGroup)) {
                 this.speakerGroup = <SVGGElement>svg.child(svgEl, "g", { class: "wom-speaker-layer" });
             }
+            if (!this.keyboardBtnGroup || !svgEl.contains(this.keyboardBtnGroup)) {
+                this.renderKeyboardModeButton();
+            }
             return true;
+        }
+
+        public renderKeyboardModeButton(): void {
+            const b = this.boardInstance || board();
+            if (!b || !b.view) return;
+            const svgEl = b.view;
+
+            if (this.keyboardBtnGroup && svgEl.contains(this.keyboardBtnGroup)) {
+                svgEl.appendChild(this.keyboardBtnGroup);
+                this.updateKeyboardButtonVisual();
+                return;
+            }
+
+            const g = <SVGGElement>svg.child(svgEl, "g", {
+                class: "wom-keyboard-toggle-btn",
+                transform: "translate(14, 413)",
+                role: "button",
+                tabindex: "0",
+                style: "cursor: pointer; pointer-events: auto; user-select: none;"
+            });
+            const titleEl = <SVGTitleElement>svg.child(g, "title", {});
+            titleEl.textContent = "Keyboard control mode";
+
+            const btnRect = <SVGRectElement>svg.child(g, "rect", {
+                x: 0,
+                y: 0,
+                width: 26,
+                height: 26,
+                rx: 5,
+                ry: 5,
+                fill: "#e2e8f0",
+                stroke: "#64748b",
+                "stroke-width": 1.5
+            });
+
+            // Keyboard outer frame inside 26x26 button
+            const frame = <SVGRectElement>svg.child(g, "rect", {
+                x: 4,
+                y: 7,
+                width: 18,
+                height: 12,
+                rx: 2,
+                ry: 2,
+                fill: "#475569",
+                style: "pointer-events: none;"
+            });
+
+            const keys: SVGRectElement[] = [];
+            // Top key row (5 keys centered horizontally inside 4..22)
+            for (const kx of [6, 9, 12, 15, 18]) {
+                keys.push(<SVGRectElement>svg.child(g, "rect", {
+                    x: kx,
+                    y: 9.5,
+                    width: 2,
+                    height: 2,
+                    rx: 0.4,
+                    fill: "#e2e8f0",
+                    style: "pointer-events: none;"
+                }));
+            }
+            // Middle key row (4 keys centered horizontally inside 4..22)
+            for (const kx of [6.5, 10, 13.5, 17]) {
+                keys.push(<SVGRectElement>svg.child(g, "rect", {
+                    x: kx,
+                    y: 12.5,
+                    width: 2.5,
+                    height: 2,
+                    rx: 0.4,
+                    fill: "#e2e8f0",
+                    style: "pointer-events: none;"
+                }));
+            }
+            // Spacebar
+            keys.push(<SVGRectElement>svg.child(g, "rect", {
+                x: 8.5,
+                y: 15.5,
+                width: 9,
+                height: 1.8,
+                rx: 0.5,
+                fill: "#e2e8f0",
+                style: "pointer-events: none;"
+            }));
+
+            const activateToggle = () => {
+                if (typeof document !== "undefined" && document.activeElement && (document.activeElement as HTMLElement).blur) {
+                    try {
+                        (document.activeElement as HTMLElement).blur();
+                    } catch (_) {}
+                }
+                if (typeof window !== "undefined" && window.focus) {
+                    try {
+                        window.focus();
+                    } catch (_) {}
+                }
+                WomKeyboardManager.getInstance().toggleKeyboardMode();
+            };
+
+            g.addEventListener("pointerdown", (e) => {
+                e.stopPropagation();
+            });
+            g.addEventListener("mousedown", (e) => {
+                e.stopPropagation();
+            });
+            g.addEventListener("click", (e) => {
+                e.stopPropagation();
+                activateToggle();
+            });
+            g.addEventListener("keydown", (e: KeyboardEvent) => {
+                if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    activateToggle();
+                }
+            });
+
+            this.keyboardBtnGroup = g;
+            this.keyboardBtnRect = btnRect;
+            this.keyboardBtnFrame = frame;
+            this.keyboardBtnKeys = keys;
+            this.updateKeyboardButtonVisual();
+        }
+
+        public updateKeyboardButtonVisual(): void {
+            if (!this.keyboardBtnRect || !this.keyboardBtnFrame) return;
+            const active = WomKeyboardManager.getInstance().isActive();
+            if (active) {
+                this.keyboardBtnRect.setAttribute("fill", "#22c55e");
+                this.keyboardBtnRect.setAttribute("stroke", "#15803d");
+                this.keyboardBtnRect.setAttribute("stroke-width", "1.8");
+                this.keyboardBtnRect.setAttribute("style", "filter: drop-shadow(0px 0px 4px rgba(34, 197, 94, 0.75));");
+                this.keyboardBtnFrame.setAttribute("fill", "#ffffff");
+                for (const k of this.keyboardBtnKeys) {
+                    k.setAttribute("fill", "#15803d");
+                }
+            } else {
+                this.keyboardBtnRect.setAttribute("fill", "#e2e8f0");
+                this.keyboardBtnRect.setAttribute("stroke", "#64748b");
+                this.keyboardBtnRect.setAttribute("stroke-width", "1.5");
+                this.keyboardBtnRect.removeAttribute("style");
+                this.keyboardBtnFrame.setAttribute("fill", "#475569");
+                for (const k of this.keyboardBtnKeys) {
+                    k.setAttribute("fill", "#e2e8f0");
+                }
+            }
         }
 
         /**
@@ -922,20 +1643,184 @@ namespace pxsim.visuals {
 
             // 4. Allocate 2D grid slot and position module
             const slot = this.allocateGridSlot(mod.colSpan, mod.rowSpan);
+            this.moduleSlotByPinKey[pinKey] = {
+                row: slot.row,
+                col: slot.col,
+                colSpan: mod.colSpan,
+                rowSpan: mod.rowSpan
+            };
             const modX = WomModuleManager.START_X + slot.col * (WomModuleManager.CELL_W + WomModuleManager.GAP_X);
             const modY = WomModuleManager.START_Y + slot.row * (WomModuleManager.CELL_H + WomModuleManager.GAP_Y);
 
             mod.element.setAttribute("transform", `translate(${modX}, ${modY})`);
             this.modulesGroup!.appendChild(mod.element);
 
+            if (mod.setKeyboardModeVisible) {
+                mod.setKeyboardModeVisible(WomKeyboardManager.getInstance().isActive());
+            }
+
             // 5. Draw Bezier signal wires from module pads to micro:bit edge connector
             this.drawWiresForModule(mod, modX, modY);
+
+            // Keep keyboard toggle button & speaker layer above newly added wires/modules
+            const b = this.boardInstance || board();
+            if (b && b.view) {
+                if (this.keyboardBtnGroup && b.view.contains(this.keyboardBtnGroup)) {
+                    b.view.appendChild(this.keyboardBtnGroup);
+                }
+                if (this.speakerGroup && b.view.contains(this.speakerGroup)) {
+                    b.view.appendChild(this.speakerGroup);
+                }
+            }
 
             // 6. Expand SVG viewBox and simulator aspect ratio to fit all rows
             this.updateViewBox();
 
             if (mod.updateState) mod.updateState();
             return mod as T;
+        }
+
+        public hasModuleType(moduleType: string): boolean {
+            for (const key of Object.keys(this.modulesByPinKey)) {
+                if (this.modulesByPinKey[key].moduleType === moduleType) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public removeModule(pins: string[]): boolean {
+            const pinKey = WomModuleManager.canonicalPinKey(pins);
+            const mod = this.modulesByPinKey[pinKey];
+            if (!mod) return false;
+
+            if (mod.dispose) {
+                mod.dispose();
+            }
+            if (mod.element && mod.element.parentNode) {
+                mod.element.parentNode.removeChild(mod.element);
+            }
+            const wireGroup = this.wiresByPinKey[pinKey];
+            if (wireGroup && wireGroup.parentNode) {
+                wireGroup.parentNode.removeChild(wireGroup);
+            }
+            delete this.wiresByPinKey[pinKey];
+
+            const slot = this.moduleSlotByPinKey[pinKey];
+            if (slot) {
+                for (let dr = 0; dr < slot.rowSpan; dr++) {
+                    const row = this.occupied[slot.row + dr];
+                    if (!row) continue;
+                    for (let dc = 0; dc < slot.colSpan; dc++) {
+                        row[slot.col + dc] = false;
+                    }
+                }
+                while (this.occupied.length > 0 && this.occupied[this.occupied.length - 1].every(v => !v)) {
+                    this.occupied.pop();
+                }
+                delete this.moduleSlotByPinKey[pinKey];
+            }
+
+            for (const p of mod.pins) {
+                if (this.pinOwner[p] === mod) {
+                    delete this.pinOwner[p];
+                }
+            }
+            delete this.modulesByPinKey[pinKey];
+
+            this.checkSoundPinConflict();
+            this.updateViewBox();
+            return true;
+        }
+
+        public clearAllModules(): void {
+            for (const key of Object.keys(this.modulesByPinKey)) {
+                const mod = this.modulesByPinKey[key];
+                if (mod && mod.dispose) {
+                    mod.dispose();
+                }
+                if (mod && mod.element && mod.element.parentNode) {
+                    mod.element.parentNode.removeChild(mod.element);
+                }
+            }
+            this.modulesByPinKey = {};
+            this.wiresByPinKey = {};
+            this.moduleSlotByPinKey = {};
+            this.pinOwner = {};
+            this.occupied = [];
+            this.warningsShown = {};
+            this.soundWarningElement = null;
+            this.soundWarningMsg = null;
+
+            if (this.wiresGroup) {
+                while (this.wiresGroup.firstChild) {
+                    this.wiresGroup.removeChild(this.wiresGroup.firstChild);
+                }
+            }
+            if (this.modulesGroup) {
+                while (this.modulesGroup.firstChild) {
+                    this.modulesGroup.removeChild(this.modulesGroup.firstChild);
+                }
+            }
+            if (this.warningGroup) {
+                while (this.warningGroup.firstChild) {
+                    this.warningGroup.removeChild(this.warningGroup.firstChild);
+                }
+            }
+        }
+
+        public syncKeyboardMode(enabled: boolean): void {
+            this.updateKeyboardButtonVisual();
+            for (const key of Object.keys(this.modulesByPinKey)) {
+                const mod = this.modulesByPinKey[key];
+                if (!mod) continue;
+                if (mod.setKeyboardModeVisible) {
+                    mod.setKeyboardModeVisible(enabled);
+                }
+                if (!enabled && mod.onKeyboardModeDisabled) {
+                    mod.onKeyboardModeDisabled();
+                }
+            }
+        }
+
+        public setKeyBadgePressed(key: string, pressed: boolean): void {
+            for (const pinKey of Object.keys(this.modulesByPinKey)) {
+                const mod = this.modulesByPinKey[pinKey];
+                if (mod && mod.setKeyBadgePressed) {
+                    mod.setKeyBadgePressed(key, pressed);
+                }
+            }
+        }
+
+        public dispatchKeyDown(key: string): void {
+            for (const pinKey of Object.keys(this.modulesByPinKey)) {
+                const mod = this.modulesByPinKey[pinKey];
+                if (mod && mod.onKeyDown) {
+                    mod.onKeyDown(key);
+                }
+            }
+        }
+
+        public dispatchKeyUp(key: string): void {
+            for (const pinKey of Object.keys(this.modulesByPinKey)) {
+                const mod = this.modulesByPinKey[pinKey];
+                if (mod && mod.onKeyUp) {
+                    mod.onKeyUp(key);
+                }
+            }
+        }
+
+        public dispatchKeyTick(
+            heldKeys: ReadonlySet<string>,
+            dtSec: number,
+            getHoldMs: (key: string) => number
+        ): void {
+            for (const pinKey of Object.keys(this.modulesByPinKey)) {
+                const mod = this.modulesByPinKey[pinKey];
+                if (mod && mod.onKeyTick) {
+                    mod.onKeyTick(heldKeys, dtSec, getHoldMs);
+                }
+            }
         }
 
         public getModuleByPins<T extends IWomModule = IWomModule>(pins: string[]): T | undefined {
@@ -985,6 +1870,11 @@ namespace pxsim.visuals {
             const boardView = this.getBoardView();
             if (!boardView || !this.wiresGroup) return;
 
+            const moduleWireGroup = <SVGGElement>svg.child(this.wiresGroup, "g", {
+                class: "wom-module-wires"
+            });
+            this.wiresByPinKey[mod.pinKey] = moduleWireGroup;
+
             const pads = mod.getWirePads();
             pads.forEach((pad, idx) => {
                 const pinName = pad.targetPin;
@@ -1015,14 +1905,14 @@ namespace pxsim.visuals {
                 const d = `M ${x1} ${y1} C ${x1 + jitter} ${y1 - dy}, ${x2 + jitter} ${y2 + dy}, ${x2} ${y2}`;
 
                 // Subtle shadow under wire for readability
-                svg.child(this.wiresGroup!, "path", {
+                svg.child(moduleWireGroup, "path", {
                     d,
                     fill: "none",
                     stroke: "rgba(0,0,0,0.35)",
                     "stroke-width": 4.5,
                     "stroke-linecap": "round"
                 });
-                svg.child(this.wiresGroup!, "path", {
+                svg.child(moduleWireGroup, "path", {
                     d,
                     fill: "none",
                     stroke: wireColor,
@@ -1031,6 +1921,43 @@ namespace pxsim.visuals {
                     opacity: 0.92
                 });
             });
+        }
+
+        private createWarningBanner(
+            msg: string,
+            fill: string,
+            stroke: string,
+            extraClass?: string
+        ): SVGGElement | null {
+            if (!this.warningGroup) return null;
+
+            const bannerIndex = Object.keys(this.warningsShown).length - 1;
+            const yOffset = 412 + bannerIndex * 26;
+            const attrs: any = { transform: `translate(46, ${yOffset})` };
+            if (extraClass) attrs.class = extraClass;
+
+            const g = <SVGGElement>svg.child(this.warningGroup, "g", attrs);
+            svg.child(g, "rect", {
+                x: 0,
+                y: 0,
+                width: 444,
+                height: 22,
+                rx: 4,
+                fill,
+                stroke,
+                "stroke-width": 1
+            });
+            const t = svg.child(g, "text", {
+                x: 8,
+                y: 15,
+                fill: "#ffffff",
+                "font-family": "monospace, sans-serif",
+                "font-size": "10.5px",
+                "font-weight": "bold"
+            });
+            t.textContent = `⚠️ ${msg}`;
+            this.updateViewBox();
+            return g;
         }
 
         private showPinConflictWarning(
@@ -1045,33 +1972,7 @@ namespace pxsim.visuals {
             this.warningsShown[msg] = true;
 
             console.warn(`[WoM Sim] ${msg}`);
-            if (!this.warningGroup) return;
-
-            const bannerIndex = Object.keys(this.warningsShown).length - 1;
-            const yOffset = 412 + bannerIndex * 26;
-            const g = svg.child(this.warningGroup, "g", {
-                transform: `translate(10, ${yOffset})`
-            });
-            svg.child(g, "rect", {
-                x: 0,
-                y: 0,
-                width: 480,
-                height: 22,
-                rx: 4,
-                fill: "#b91c1c",
-                stroke: "#fca5a5",
-                "stroke-width": 1
-            });
-            const t = svg.child(g, "text", {
-                x: 8,
-                y: 15,
-                fill: "#ffffff",
-                "font-family": "monospace, sans-serif",
-                "font-size": "10.5px",
-                "font-weight": "bold"
-            });
-            t.textContent = `⚠️ ${msg}`;
-            this.updateViewBox();
+            this.createWarningBanner(msg, "#b91c1c", "#fca5a5");
         }
 
         public showLedPinConflictWarning(
@@ -1087,33 +1988,7 @@ namespace pxsim.visuals {
             this.warningsShown[msg] = true;
 
             console.warn(`[WoM Sim] ${msg}`);
-            if (!this.warningGroup) return;
-
-            const bannerIndex = Object.keys(this.warningsShown).length - 1;
-            const yOffset = 412 + bannerIndex * 26;
-            const g = svg.child(this.warningGroup, "g", {
-                transform: `translate(10, ${yOffset})`
-            });
-            svg.child(g, "rect", {
-                x: 0,
-                y: 0,
-                width: 480,
-                height: 22,
-                rx: 4,
-                fill: "#c2410c",
-                stroke: "#fdba74",
-                "stroke-width": 1
-            });
-            const t = svg.child(g, "text", {
-                x: 8,
-                y: 15,
-                fill: "#ffffff",
-                "font-family": "monospace, sans-serif",
-                "font-size": "10.5px",
-                "font-weight": "bold"
-            });
-            t.textContent = `⚠️ ${msg}`;
-            this.updateViewBox();
+            this.createWarningBanner(msg, "#c2410c", "#fdba74");
         }
 
         public setAudioPin(pinId: number): void {
@@ -1169,16 +2044,7 @@ namespace pxsim.visuals {
             this.warningsShown[msg] = true;
             this.soundWarningMsg = msg;
             console.warn(`[WoM Sim] ${msg}`);
-            if (!this.warningGroup) return;
-
-            const bannerIndex = Object.keys(this.warningsShown).length - 1;
-            const yOffset = 412 + bannerIndex * 26;
-            const g = <SVGGElement>svg.child(this.warningGroup, "g", { class: "wom-warning-sound", transform: `translate(10, ${yOffset})` });
-            this.soundWarningElement = g;
-            svg.child(g, "rect", { x: 0, y: 0, width: 480, height: 22, rx: 4, fill: "#c2410c", stroke: "#fdba74", "stroke-width": 1 });
-            const t = svg.child(g, "text", { x: 8, y: 15, fill: "#ffffff", "font-family": "monospace, sans-serif", "font-size": "10.5px", "font-weight": "bold" });
-            t.textContent = `⚠️ ${msg}`;
-            this.updateViewBox();
+            this.soundWarningElement = this.createWarningBanner(msg, "#c2410c", "#fdba74", "wom-warning-sound");
             this.updateAudioSpeakerIcon();
         }
 
@@ -1192,7 +2058,7 @@ namespace pxsim.visuals {
                 this.soundWarningElement = null;
                 if (this.warningGroup) {
                     for (let i = 0; i < this.warningGroup.children.length; i++) {
-                        (this.warningGroup.children[i] as SVGGElement).setAttribute("transform", `translate(10, ${412 + i * 26})`);
+                        (this.warningGroup.children[i] as SVGGElement).setAttribute("transform", `translate(46, ${412 + i * 26})`);
                     }
                 }
                 this.updateViewBox();
@@ -1248,8 +2114,8 @@ namespace pxsim.visuals {
             const warningExtra = Math.max(0, (numWarnings - 1) * 26);
             const womHeight = numRows > 0
                 ? WomModuleManager.START_Y + numRows * (WomModuleManager.CELL_H + WomModuleManager.GAP_Y) + 16
-                : 430;
-            const requiredHeight = Math.max(430 + warningExtra, womHeight);
+                : 445;
+            const requiredHeight = Math.max(445 + warningExtra, womHeight);
             b.view.setAttribute("viewBox", `0 0 500 ${requiredHeight}`);
 
             if (requiredHeight !== this.lastPostedHeight && typeof Runtime !== "undefined" && Runtime.postMessage) {

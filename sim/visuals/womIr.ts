@@ -2,8 +2,11 @@
 
 namespace pxsim.visuals {
     export class WomIrModule extends WomModuleBase {
-        /** True when mouse hovers over the module (obstacle detected -> active-low 0) */
+        /** True when mouse hovers or assigned key is held (obstacle detected -> active-low 0) */
         private obstacleDetected = false;
+        private isHovering = false;
+        private isKeyPressed = false;
+        private assignedKey: string | null = null;
         private indicatorCircle: SVGCircleElement;
 
         constructor(pins: string[]) {
@@ -21,14 +24,46 @@ namespace pxsim.visuals {
             this.indicatorCircle = this.addCircleOverlay(74, 72, 46, "#ef4444", 0.4);
             this.setBadgeText("False", "#64748b");
 
+            this.assignedKey = this.requestKey();
+            this.addKeyBadge(26, 24, this.assignedKey);
+
             this.bindHover((hovering) => {
-                this.obstacleDetected = hovering;
-                this.indicatorCircle.setAttribute("opacity", hovering ? "1" : "0");
-                this.setBadgeText(hovering ? "True" : "False", hovering ? "#ef4444" : "#64748b");
-                this.syncPinState();
+                this.isHovering = hovering;
+                this.refreshDetectionState();
             });
 
             this.syncPinState();
+        }
+
+        private refreshDetectionState(): void {
+            this.obstacleDetected = this.isHovering || this.isKeyPressed;
+            this.indicatorCircle.setAttribute("opacity", this.obstacleDetected ? "1" : "0");
+            this.setBadgeText(this.obstacleDetected ? "True" : "False", this.obstacleDetected ? "#ef4444" : "#64748b");
+            this.syncPinState();
+            if (typeof runtime !== "undefined" && runtime) {
+                runtime.queueDisplayUpdate();
+            }
+        }
+
+        public onKeyDown(key: string): void {
+            if (this.assignedKey && key === this.assignedKey && !this.isKeyPressed) {
+                this.isKeyPressed = true;
+                this.refreshDetectionState();
+            }
+        }
+
+        public onKeyUp(key: string): void {
+            if (this.assignedKey && key === this.assignedKey && this.isKeyPressed) {
+                this.isKeyPressed = false;
+                this.refreshDetectionState();
+            }
+        }
+
+        public onKeyboardModeDisabled(): void {
+            if (this.isKeyPressed) {
+                this.isKeyPressed = false;
+                this.refreshDetectionState();
+            }
         }
 
         private syncPinState(): void {

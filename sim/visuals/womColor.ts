@@ -60,6 +60,13 @@ namespace pxsim.visuals {
         private animFrameId: number | null = null;
         private lastFrameTime = 0;
 
+        /** Keyboard control state for Red, Green, Blue circles */
+        private redKey: string | null = null;
+        private greenKey: string | null = null;
+        private blueKey: string | null = null;
+        private mouseActiveBall: ColorBall | null = null;
+        private keyHeldBallIds: Set<"red" | "green" | "blue"> = new Set();
+
         constructor(pins: string[]) {
             super({
                 moduleType: "color",
@@ -162,6 +169,14 @@ namespace pxsim.visuals {
             // 5. Camera mode toggle button in top-left corner of sensor
             this.createCameraButton();
 
+            // 6. Allocate 3 keyboard keys for Red, Green, and Blue circles
+            this.redKey = this.requestKey();
+            this.greenKey = this.requestKey();
+            this.blueKey = this.requestKey();
+            this.addKeyBadge(33, 98, this.redKey, { accentColor: "#ef4444" });
+            this.addKeyBadge(60, 98, this.greenKey, { accentColor: "#22c55e" });
+            this.addKeyBadge(88, 98, this.blueKey, { accentColor: "#3b82f6" });
+
             this.setupDragging();
             this.sampleRgb(true);
             this.ensurePhysicsLoop();
@@ -253,6 +268,10 @@ namespace pxsim.visuals {
         }
 
         private setBallsVisible(visible: boolean): void {
+            if (!visible) {
+                this.keyHeldBallIds.clear();
+                this.mouseActiveBall = null;
+            }
             for (const ball of this.balls) {
                 if (!visible) {
                     ball.isDragging = false;
@@ -310,14 +329,12 @@ namespace pxsim.visuals {
         }
 
         private setupDragging(): void {
-            let activeBall: ColorBall | null = null;
-
             for (const ball of this.balls) {
                 ball.group.addEventListener("pointerdown", (e: PointerEvent) => {
                     if (this.cameraMode) return;
                     e.stopPropagation();
                     e.preventDefault();
-                    activeBall = ball;
+                    this.mouseActiveBall = ball;
                     ball.isDragging = true;
                     ball.vy = 0;
                     ball.group.style.cursor = "grabbing";
@@ -334,6 +351,7 @@ namespace pxsim.visuals {
             }
 
             const onPointerMove = (e: PointerEvent) => {
+                const activeBall = this.mouseActiveBall;
                 if (!activeBall || this.cameraMode) return;
                 e.stopPropagation();
                 e.preventDefault();
@@ -366,12 +384,16 @@ namespace pxsim.visuals {
             };
 
             const onPointerUp = (e?: PointerEvent) => {
-                if (!activeBall) return;
-                const released = activeBall;
-                activeBall = null;
-                released.isDragging = false;
+                const released = this.mouseActiveBall;
+                if (!released) return;
+                this.mouseActiveBall = null;
                 released.group.style.cursor = "grab";
-                released.circle.setAttribute("stroke-width", "1.6");
+                if (released.id !== "yellow" && this.keyHeldBallIds.has(released.id)) {
+                    this.bringBallToCenter(released);
+                } else {
+                    released.isDragging = false;
+                    released.circle.setAttribute("stroke-width", "1.6");
+                }
                 if (e) {
                     try {
                         released.group.releasePointerCapture(e.pointerId);
@@ -389,6 +411,77 @@ namespace pxsim.visuals {
             this.element.addEventListener("pointerup", onPointerUp);
             this.element.addEventListener("pointercancel", onPointerUp);
             this.element.addEventListener("pointerleave", onPointerUp);
+        }
+
+        private getBallIdForKey(key: string): "red" | "green" | "blue" | null {
+            if (this.redKey && key === this.redKey) return "red";
+            if (this.greenKey && key === this.greenKey) return "green";
+            if (this.blueKey && key === this.blueKey) return "blue";
+            return null;
+        }
+
+        private getBallById(id: "red" | "green" | "blue"): ColorBall | undefined {
+            for (const b of this.balls) {
+                if (b.id === id) return b;
+            }
+            return undefined;
+        }
+
+        private bringBallToCenter(ball: ColorBall): void {
+            ball.x = this.sensorCenterX;
+            ball.y = this.sensorCenterY;
+            ball.vy = 0;
+            ball.isDragging = true;
+            ball.group.setAttribute(
+                "transform",
+                `translate(${ball.x.toFixed(1)}, ${ball.y.toFixed(1)})`
+            );
+            ball.circle.setAttribute("stroke-width", "2.4");
+            this.overlayGroup.appendChild(ball.group);
+            if (this.cameraBtnGroup) {
+                this.overlayGroup.appendChild(this.cameraBtnGroup);
+            }
+            this.sampleRgb(true);
+            this.ensurePhysicsLoop();
+            if (typeof runtime !== "undefined" && runtime) {
+                runtime.queueDisplayUpdate();
+            }
+        }
+
+        public onKeyDown(key: string): void {
+            if (this.cameraMode) return;
+            const ballId = this.getBallIdForKey(key);
+            if (!ballId) return;
+            this.keyHeldBallIds.add(ballId);
+            const ball = this.getBallById(ballId);
+            if (ball && this.mouseActiveBall !== ball) {
+                this.bringBallToCenter(ball);
+            }
+        }
+
+        public onKeyUp(key: string): void {
+            const ballId = this.getBallIdForKey(key);
+            if (!ballId || !this.keyHeldBallIds.delete(ballId)) return;
+            const ball = this.getBallById(ballId);
+            if (ball && this.mouseActiveBall !== ball) {
+                ball.isDragging = false;
+                ball.circle.setAttribute("stroke-width", "1.6");
+                this.ensurePhysicsLoop();
+            }
+        }
+
+        public onKeyboardModeDisabled(): void {
+            if (this.keyHeldBallIds.size === 0) return;
+            const ids = Array.from(this.keyHeldBallIds);
+            this.keyHeldBallIds.clear();
+            for (const id of ids) {
+                const ball = this.getBallById(id);
+                if (ball && this.mouseActiveBall !== ball) {
+                    ball.isDragging = false;
+                    ball.circle.setAttribute("stroke-width", "1.6");
+                }
+            }
+            this.ensurePhysicsLoop();
         }
 
         /**

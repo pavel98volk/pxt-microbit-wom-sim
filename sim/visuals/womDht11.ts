@@ -38,6 +38,14 @@ namespace pxsim.visuals {
         private humLabel: SVGTextElement;
         private humValueText: SVGTextElement;
 
+        // Keyboard shortcut assignments & hold accumulators
+        private tempDecKey: string | null = null;
+        private tempIncKey: string | null = null;
+        private humDecKey: string | null = null;
+        private humIncKey: string | null = null;
+        private tempCarry = 0;
+        private humCarry = 0;
+
         constructor(pins: string[], args: string[] = []) {
             super({
                 moduleType: "dht11",
@@ -284,12 +292,95 @@ namespace pxsim.visuals {
             // Setup pointer dragging for both sliders
             this.setupInteractions(tempHitZone, humHitZone);
 
+            // Allocate 4 keyboard keys: temp (-/+) and humidity (-/+)
+            this.tempDecKey = this.requestKey();
+            this.tempIncKey = this.requestKey();
+            this.humDecKey = this.requestKey();
+            this.humIncKey = this.requestKey();
+            this.addKeyBadge(50, 26, this.tempIncKey, { hint: "+" });
+            this.addKeyBadge(50, 96, this.tempDecKey, { hint: "−" });
+            this.addKeyBadge(98, 26, this.humIncKey, { hint: "+" });
+            this.addKeyBadge(98, 96, this.humDecKey, { hint: "−" });
+
             // Initialize thermodynamic baseline (constant water vapor per m^3)
             this.updateAbsoluteWaterDensity();
 
             // Initial visual update
             this.updateVisuals();
             this.syncPinState();
+        }
+
+        private setTemperature(newTempC: number): void {
+            const clamped = Math.max(0, Math.min(50, Math.round(newTempC)));
+            if (clamped === this.tempC) return;
+            this.tempC = clamped;
+            this.updateHumidityFromPhysics();
+            this.updateVisuals();
+            this.syncPinState();
+        }
+
+        private setHumidity(newHum: number): void {
+            const clamped = Math.max(0, Math.min(100, Math.round(newHum)));
+            if (clamped === this.humidity) return;
+            this.humidity = clamped;
+            this.updateAbsoluteWaterDensity();
+            this.updateVisuals();
+            this.syncPinState();
+        }
+
+        public onKeyDown(key: string): void {
+            if (this.tempDecKey && key === this.tempDecKey) {
+                this.tempCarry = 0;
+                this.setTemperature(this.tempC - 1);
+            } else if (this.tempIncKey && key === this.tempIncKey) {
+                this.tempCarry = 0;
+                this.setTemperature(this.tempC + 1);
+            } else if (this.humDecKey && key === this.humDecKey) {
+                this.humCarry = 0;
+                this.setHumidity(this.humidity - 1);
+            } else if (this.humIncKey && key === this.humIncKey) {
+                this.humCarry = 0;
+                this.setHumidity(this.humidity + 1);
+            }
+        }
+
+        public onKeyTick(
+            heldKeys: ReadonlySet<string>,
+            dtSec: number,
+            getHoldMs: (key: string) => number
+        ): void {
+            const tempDecHeld = !!(this.tempDecKey && heldKeys.has(this.tempDecKey) && getHoldMs(this.tempDecKey) > 120);
+            const tempIncHeld = !!(this.tempIncKey && heldKeys.has(this.tempIncKey) && getHoldMs(this.tempIncKey) > 120);
+            if (tempDecHeld !== tempIncHeld) {
+                const dir = tempIncHeld ? 1 : -1;
+                this.tempCarry += dir * 15 * dtSec;
+                const step = this.tempCarry >= 0 ? Math.floor(this.tempCarry) : Math.ceil(this.tempCarry);
+                if (step !== 0) {
+                    this.tempCarry -= step;
+                    this.setTemperature(this.tempC + step);
+                }
+            } else {
+                this.tempCarry = 0;
+            }
+
+            const humDecHeld = !!(this.humDecKey && heldKeys.has(this.humDecKey) && getHoldMs(this.humDecKey) > 120);
+            const humIncHeld = !!(this.humIncKey && heldKeys.has(this.humIncKey) && getHoldMs(this.humIncKey) > 120);
+            if (humDecHeld !== humIncHeld) {
+                const dir = humIncHeld ? 1 : -1;
+                this.humCarry += dir * 30 * dtSec;
+                const step = this.humCarry >= 0 ? Math.floor(this.humCarry) : Math.ceil(this.humCarry);
+                if (step !== 0) {
+                    this.humCarry -= step;
+                    this.setHumidity(this.humidity + step);
+                }
+            } else {
+                this.humCarry = 0;
+            }
+        }
+
+        public onKeyboardModeDisabled(): void {
+            this.tempCarry = 0;
+            this.humCarry = 0;
         }
 
         /** Saturation water vapor density (g/m^3) at temperature T in °C (Magnus formula) */

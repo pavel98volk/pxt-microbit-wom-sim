@@ -293,6 +293,24 @@ See [sim/public/sprites/README.md](file:///home/tresspass/Projects/pxt-microbit-
 4. **Hash & Query Parameter Boot Handler (`handleExternalImportAsync`)**:
    - If the custom simulator is loaded with `#pub:_<id>`, `#import:_<id>`, or `?import=https://makecode.microbit.org/...`, the script ID is parsed and imported via `pxt.workspace.installByIdAsync(scriptId)`, flowing through the sanitized `installAsync` pipeline.
 
+---
+
+## 8. Keyboard Mode & Concurrent Sensor Control (`sim/visuals/womManager.ts`)
+
+- **Keyboard Mode Toggle Button**: A `26x26` rounded square button (`.wom-keyboard-toggle-btn`) with a keyboard glyph is rendered directly under the micro:bit at `(14, 413)` inside `b.view` (`updateViewBox()` enforces a minimum height of `445`, and warning banners sit at `x = 46, width = 444`). It is grey when inactive and lights up green (`#22c55e`) when keyboard mode is active.
+- **`WomKeyboardManager` Singleton (`sim/visuals/womManager.ts`)**:
+  - Manages the shared pool of alphanumeric keys (`Q`..`0`, excluding `W`, `A`, `S`, `D` which are reserved for a second Joystick) via `assign_key()`, `return_key(key)`, and `resetPool()`, plus directional joystick slots via `assignJoystickKeys()` and `returnJoystickKeys()`.
+  - `WomModuleBase.requestKey()` allocates keys from the pool and tracks them in `allocatedKeys`; `WomModuleBase.dispose()` returns all allocated keys via `return_key()`. `WomModuleManager.removeModule(pins)` and `clearAllModules()` call `mod.dispose()`, and `WomModuleManager.initBoard(b)` resets the pool and disables keyboard mode on simulator restart.
+  - Captures `keydown`/`keyup` on `window` (and same-origin `window.parent`, ignoring text inputs/textareas/`.monaco-editor`) only while keyboard mode is active, normalizes physical `e.code` keys (`KeyA`..`KeyZ`, `Digit0`..`Digit9`, `Arrow*`), and drives a `requestAnimationFrame` hold loop (`onKeyDown`, `onKeyUp`, `onKeyTick`, `onKeyboardModeDisabled`) for concurrent multi-sensor control.
+- **Per-Module Key Overlay & Allocations**:
+  - `WomModuleBase.addKeyBadge(...)` renders white rounded-square badges (`fill: "#ffffff"`, `stroke: "#475569"`) inside `this.keyOverlayGroup`, toggled visible/hidden via `setKeyboardModeVisible(enabled)` when entering/exiting keyboard mode.
+  - **Binary Sensors (1 key each)**: `womButton` (presses button), `womIr` (detects obstacle), `womPir` (orbits warm hand around sensor center).
+  - **Two-Key Sensors (`-`/`+`)**: `womUltrasonic` (distance `0..300 cm`), `womPotentiometer` (`0..1023`), `womLight` (`0..1023`).
+  - **Joystick (`womJoystick`)**: 1st instance uses `ArrowUp`/`ArrowDown`/`ArrowLeft`/`ArrowRight`, 2nd instance uses `W`/`A`/`S`/`D`, and 3rd+ instances receive no keys and render no key overlay (0 pool keys consumed).
+  - **DHT11 (`womDht11`)**: 4 keys (`-`/`+` Temperature `0..50 °C` and `-`/`+` Humidity `0..100 %`).
+  - **Color Sensor (`womColor`)**: 3 keys bringing Red, Green, and Blue balls to sensor center `(74, 72)` while held, releasing back under gravity on keyup.
+
+
 
 
 

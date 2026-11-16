@@ -3,6 +3,11 @@
 namespace pxsim.visuals {
     export class WomUltrasonicModule extends WomModuleBase {
         private distanceCm = 25;
+        private readoutEl: HTMLDivElement;
+        private sliderEl: HTMLInputElement;
+        private decKey: string | null = null;
+        private incKey: string | null = null;
+        private keyDistCarry = 0;
 
         constructor(pins: string[]) {
             super({
@@ -26,6 +31,7 @@ namespace pxsim.visuals {
             const readout = document.createElement("div");
             readout.style.cssText = "font-size:16px;font-weight:bold;color:#ffffff;";
             readout.textContent = `${this.distanceCm} cm`;
+            this.readoutEl = readout;
 
             const slider = document.createElement("input");
             slider.type = "range";
@@ -33,20 +39,69 @@ namespace pxsim.visuals {
             slider.max = "300";
             slider.value = String(this.distanceCm);
             slider.style.cssText = "width:100%;cursor:pointer;";
+            this.sliderEl = slider;
 
             slider.addEventListener("input", () => {
-                this.distanceCm = parseInt(slider.value, 10) || 0;
-                readout.textContent = `${this.distanceCm} cm`;
-                this.setBadgeText(`${this.distanceCm}cm`, "#38bdf8");
-                this.syncPinState();
+                this.setDistance(parseInt(slider.value, 10) || 0);
             });
 
             container.appendChild(title);
             container.appendChild(readout);
             container.appendChild(slider);
 
+            this.decKey = this.requestKey();
+            this.incKey = this.requestKey();
+            this.addKeyBadge(190, 106, this.decKey, { hint: "−" });
+            this.addKeyBadge(282, 106, this.incKey, { hint: "+" });
+
             this.setBadgeText(`${this.distanceCm}cm`, "#38bdf8");
             this.syncPinState();
+        }
+
+        private setDistance(cm: number): void {
+            const clamped = Math.max(0, Math.min(300, Math.round(cm)));
+            this.distanceCm = clamped;
+            this.sliderEl.value = String(clamped);
+            this.readoutEl.textContent = `${clamped} cm`;
+            this.setBadgeText(`${clamped}cm`, "#38bdf8");
+            this.syncPinState();
+            if (typeof runtime !== "undefined" && runtime) {
+                runtime.queueDisplayUpdate();
+            }
+        }
+
+        public onKeyDown(key: string): void {
+            if (this.decKey && key === this.decKey) {
+                this.keyDistCarry = 0;
+                this.setDistance(this.distanceCm - 1);
+            } else if (this.incKey && key === this.incKey) {
+                this.keyDistCarry = 0;
+                this.setDistance(this.distanceCm + 1);
+            }
+        }
+
+        public onKeyTick(
+            heldKeys: ReadonlySet<string>,
+            dtSec: number,
+            getHoldMs: (key: string) => number
+        ): void {
+            const decHeld = !!(this.decKey && heldKeys.has(this.decKey) && getHoldMs(this.decKey) > 120);
+            const incHeld = !!(this.incKey && heldKeys.has(this.incKey) && getHoldMs(this.incKey) > 120);
+            if (decHeld === incHeld) {
+                this.keyDistCarry = 0;
+                return;
+            }
+            const dir = incHeld ? 1 : -1;
+            this.keyDistCarry += dir * 65 * dtSec;
+            const step = this.keyDistCarry >= 0 ? Math.floor(this.keyDistCarry) : Math.ceil(this.keyDistCarry);
+            if (step !== 0) {
+                this.keyDistCarry -= step;
+                this.setDistance(this.distanceCm + step);
+            }
+        }
+
+        public onKeyboardModeDisabled(): void {
+            this.keyDistCarry = 0;
         }
 
         private syncPinState(): void {

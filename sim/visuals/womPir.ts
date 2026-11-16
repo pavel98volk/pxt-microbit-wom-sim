@@ -38,6 +38,8 @@ namespace pxsim.visuals {
         private decayAnimId: number | null = null;
         private lastDecayTime = 0;
 
+        private assignedKey: string | null = null;
+
         constructor(pins: string[]) {
             super({
                 moduleType: "pir",
@@ -123,10 +125,38 @@ namespace pxsim.visuals {
             // Setup dragging interactions
             this.setupDraggables();
 
+            // Allocate keyboard shortcut to orbit the warm hand around the sensor center
+            this.assignedKey = this.requestKey();
+            this.addKeyBadge(26, 24, this.assignedKey);
+
             // Initial render
             this.renderArrow(initialObs);
             this.setBadgeText("Idle", "#64748b");
             this.syncPinState();
+        }
+
+        private rotateHandAroundCenter(deltaRad: number): void {
+            const vx = this.handX - this.sensorCenterX;
+            const vy = this.handY - this.sensorCenterY;
+            const rawDist = Math.hypot(vx, vy);
+            const orbitRadius = Math.max(28, Math.min(48, rawDist > 1 ? rawDist : 42));
+            const currentAngle = rawDist > 1e-3 ? Math.atan2(vy, vx) : Math.PI * 0.75;
+            const nextAngle = currentAngle + deltaRad;
+            const nextX = Math.max(18, Math.min(this.width - 18, this.sensorCenterX + Math.cos(nextAngle) * orbitRadius));
+            const nextY = Math.max(18, Math.min(this.height - 24, this.sensorCenterY + Math.sin(nextAngle) * orbitRadius));
+            this.moveHand(nextX, nextY);
+        }
+
+        public onKeyDown(key: string): void {
+            if (this.assignedKey && key === this.assignedKey) {
+                this.rotateHandAroundCenter(0.4);
+            }
+        }
+
+        public onKeyTick(heldKeys: ReadonlySet<string>, dtSec: number): void {
+            if (this.assignedKey && heldKeys.has(this.assignedKey)) {
+                this.rotateHandAroundCenter(3.8 * dtSec);
+            }
         }
 
         private setupDraggables(): void {

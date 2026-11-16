@@ -7,6 +7,9 @@ namespace pxsim.visuals {
         private rotorGroup: SVGGElement;
         private readonly centerX = 74;
         private readonly centerY = 72;
+        private decKey: string | null = null;
+        private incKey: string | null = null;
+        private keyCarry = 0;
 
         constructor(pins: string[]) {
             super({
@@ -102,8 +105,62 @@ namespace pxsim.visuals {
             this.element.addEventListener("pointerup", endDrag);
             this.element.addEventListener("pointercancel", endDrag);
 
+            this.decKey = this.requestKey();
+            this.incKey = this.requestKey();
+            this.addKeyBadge(26, 114, this.decKey, { hint: "−" });
+            this.addKeyBadge(122, 114, this.incKey, { hint: "+" });
+
             this.setBadgeText(String(this.currentValue), "#38bdf8");
             this.syncPinState();
+        }
+
+        private setValue(val: number): void {
+            const clamped = Math.max(0, Math.min(1023, Math.round(val)));
+            this.currentValue = clamped;
+            this.angleDeg = (clamped / 1023) * 270 - 135;
+            this.rotorGroup.setAttribute(
+                "transform",
+                `rotate(${this.angleDeg}, ${this.centerX}, ${this.centerY})`
+            );
+            this.setBadgeText(String(this.currentValue), "#38bdf8");
+            this.syncPinState();
+            if (typeof runtime !== "undefined" && runtime) {
+                runtime.queueDisplayUpdate();
+            }
+        }
+
+        public onKeyDown(key: string): void {
+            if (this.decKey && key === this.decKey) {
+                this.keyCarry = 0;
+                this.setValue(this.currentValue - 8);
+            } else if (this.incKey && key === this.incKey) {
+                this.keyCarry = 0;
+                this.setValue(this.currentValue + 8);
+            }
+        }
+
+        public onKeyTick(
+            heldKeys: ReadonlySet<string>,
+            dtSec: number,
+            getHoldMs: (key: string) => number
+        ): void {
+            const decHeld = !!(this.decKey && heldKeys.has(this.decKey) && getHoldMs(this.decKey) > 120);
+            const incHeld = !!(this.incKey && heldKeys.has(this.incKey) && getHoldMs(this.incKey) > 120);
+            if (decHeld === incHeld) {
+                this.keyCarry = 0;
+                return;
+            }
+            const dir = incHeld ? 1 : -1;
+            this.keyCarry += dir * 320 * dtSec;
+            const step = this.keyCarry >= 0 ? Math.floor(this.keyCarry) : Math.ceil(this.keyCarry);
+            if (step !== 0) {
+                this.keyCarry -= step;
+                this.setValue(this.currentValue + step);
+            }
+        }
+
+        public onKeyboardModeDisabled(): void {
+            this.keyCarry = 0;
         }
 
         private syncPinState(): void {
