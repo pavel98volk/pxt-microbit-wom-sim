@@ -48,7 +48,8 @@
     },
     "dependencies": {
         "pxt-common-packages": "14.0.2",
-        "pxt-core": "13.0.1"
+        "pxt-core": "13.0.1",
+        "uglify-js": "^3.19.3"
     },
     "overrides": {
         "@blockly/field-grid-dropdown": {

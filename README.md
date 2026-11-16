@@ -113,3 +113,7 @@ Sometimes, your built folder might be in a bad state, clean it and try again.
 ```
 pxt clean
 ```
+
+### Packaging for github-pages
+
+pxt staticpkg --githubpages --minify
