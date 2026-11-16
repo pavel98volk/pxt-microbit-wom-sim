@@ -42,6 +42,38 @@ function hideHomeScreenGalleries() {
     `);
 }
 
+// GitHub Pages only: root-relative /static/logo/social-buttons/*.png (Google Classroom / Teams share buttons) 404 when
+// hosted under /<repo>/. The path is hardcoded in pxt-core's SocialButton, so rewrite the URL at the moment it is
+// assigned to an <img> (before the browser requests it) instead of patching the DOM afterwards.
+function redirectSocialButtonLogos() {
+    if (typeof window === "undefined") return;
+    const w = window as any;
+    if (w._womSocialLogoHook) return;
+    w._womSocialLogoHook = true;
+
+    const prefix = "/static/logo/social-buttons/";
+    const rewrite = (v: any) =>
+        typeof v === "string" && v.indexOf(prefix) === 0 ? "https://makecode.microbit.org" + v : v;
+
+    // img.src = "..."
+    const desc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+    if (desc && desc.set) {
+        Object.defineProperty(HTMLImageElement.prototype, "src", {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: desc.get,
+            set: function (this: HTMLImageElement, v: any) { desc.set!.call(this, rewrite(v)); }
+        });
+    }
+
+    // img.setAttribute("src", "...") (what React uses)
+    const origSetAttribute = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function (this: Element, name: string, value: string) {
+        if (this.tagName === "IMG" && name.toLowerCase() === "src") value = rewrite(value);
+        return origSetAttribute.call(this, name, value);
+    };
+}
+
 function applyGithubIoMasking() {
     ensureCloudApiRoot();
     if (typeof window === "undefined" || !window.location) return;
@@ -50,6 +82,7 @@ function applyGithubIoMasking() {
     if (!isGithubIo) return;
 
     hideHomeScreenGalleries();
+    redirectSocialButtonLogos();
 
     // 1. Disable auth in pxt.auth so pxt.auth.hasIdentity() evaluates to false
     if ((pxt as any).auth?.enableAuth) {
